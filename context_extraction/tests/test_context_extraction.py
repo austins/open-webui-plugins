@@ -2,8 +2,9 @@ import asyncio
 import copy
 import json
 import logging
+import sys
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -160,6 +161,205 @@ class TestContextExtraction:
             rerun = run(make_filter(threshold=3_000), sent[1:])
 
         assert rerun == sent
+
+    def test_tool_loop_prefix_stays_stable_when_model_system_prompt_is_injected(self, monkeypatch):
+        model_system = "Follow all workspace rules carefully. " * 100
+        models_mod = ModuleType("open_webui.models.models")
+
+        class FakeModels:
+            @staticmethod
+            async def get_model_by_id(model_id):
+                if model_id == "demo-model":
+                    return SimpleNamespace(params=SimpleNamespace(model_dump=lambda: {"system": model_system}))
+                return None
+
+        models_mod.Models = FakeModels
+        monkeypatch.setitem(sys.modules, "open_webui", ModuleType("open_webui"))
+        monkeypatch.setitem(sys.modules, "open_webui.models", ModuleType("open_webui.models"))
+        monkeypatch.setitem(sys.modules, "open_webui.models.models", models_mod)
+
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+        flt = make_filter(threshold=3_000)
+        base_system = [{"role": "system", "content": "tool guidance"}, {"role": "system", "content": "extra context"}]
+        merged_after_provider = [{"role": "system", "content": f"{model_system}\ntool guidance\nextra context"}]
+
+        messages = history(38, output_chars=100) + [user("next ask")]
+        call1_body = {"model": "demo-model", "messages": [*copy.deepcopy(base_system), *copy.deepcopy(messages)]}
+        call1 = asyncio.run(
+            flt.request(
+                call1_body,
+                __metadata__={"chat_id": "chat1", "message_id": "m1"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo-model", "info": {"params": {}}},
+            )
+        )["messages"]
+        assert call1[:2] == base_system
+        assert call1[2]["content"].startswith(ce.SUMMARY_HEADING)
+
+        # Open WebUI merges system messages and injects the model system prompt before the tool-loop rerun.
+        tool_turn = [
+            assistant(calls=[("loop1", "run_shell", {"command": "pytest"})]),
+            tool("loop1", "ok " + "y" * 200),
+        ]
+        call2_body = {"model": "demo-model", "messages": [*copy.deepcopy(merged_after_provider), *call1[2:], *tool_turn]}
+        call2 = asyncio.run(
+            flt.request(
+                call2_body,
+                __metadata__={"chat_id": "chat1", "message_id": "m1"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo-model", "info": {"params": {}}},
+            )
+        )["messages"]
+
+        assert call2[1 : len(call1) - 1] == call1[2:]
+
+        # Next turn arrives with a new message_id and again without the model system prompt injected yet.
+        next_history = [*messages, *tool_turn, assistant("done"), user("follow up")]
+        next_call1_body = {"model": "demo-model", "messages": [*copy.deepcopy(base_system), *copy.deepcopy(next_history)]}
+        next_call1 = asyncio.run(
+            flt.request(
+                next_call1_body,
+                __metadata__={"chat_id": "chat1", "message_id": "m2"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo-model", "info": {"params": {}}},
+            )
+        )["messages"]
+
+        assert next_call1[2 : len(call2) + 1] == call2[1:]
+
+    def test_first_compaction_on_tool_loop_does_not_uncompact_on_next_turn(self, monkeypatch):
+        model_system = "Detailed model instructions. " * 100
+        models_mod = ModuleType("open_webui.models.models")
+
+        class FakeModels:
+            @staticmethod
+            async def get_model_by_id(model_id):
+                return SimpleNamespace(params=SimpleNamespace(model_dump=lambda: {"system": model_system}))
+
+        models_mod.Models = FakeModels
+        monkeypatch.setitem(sys.modules, "open_webui", ModuleType("open_webui"))
+        monkeypatch.setitem(sys.modules, "open_webui.models", ModuleType("open_webui.models"))
+        monkeypatch.setitem(sys.modules, "open_webui.models.models", models_mod)
+
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+        # Threshold chosen so Call 1 (with model_system) is just below it and Call 2 crosses it.
+        flt = make_filter(threshold=3_000, stub_min_chars=10_000)
+        base_system = [{"role": "system", "content": "base"}]
+        injected_system = [{"role": "system", "content": f"{model_system}\nbase"}]
+
+        # Grow history until one turn before compaction, then trigger compaction on the tool result.
+        messages = history(10, output_chars=250) + [user("trigger")]
+        while True:
+            probe_body = {"model": "demo", "messages": [*copy.deepcopy(injected_system), *copy.deepcopy(messages)]}
+            probe = asyncio.run(
+                make_filter(threshold=3_000, stub_min_chars=10_000).request(
+                    probe_body, __metadata__={"chat_id": "probe", "message_id": "p"}, __user__={"id": "u1"}
+                )
+            )["messages"]
+            if probe[1]["content"].startswith(ce.SUMMARY_HEADING):
+                messages = messages[:-5] + [user("trigger")]
+                break
+            messages = messages[:-1] + turn(len(messages) // 4 + 1, output_chars=250) + [user("trigger")]
+
+        call1_body = {"model": "demo", "messages": [*copy.deepcopy(base_system), *copy.deepcopy(messages)]}
+        call1 = asyncio.run(
+            flt.request(
+                call1_body,
+                __metadata__={"chat_id": "chat2", "message_id": "m1"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo", "info": {"params": {}}},
+            )
+        )["messages"]
+        assert not call1[1]["content"].startswith(ce.SUMMARY_HEADING)
+
+        tool_turn = [
+            assistant(calls=[("t1", "run_shell", {"command": "check"})]),
+            tool("t1", "result " + "z" * 1_600),
+        ]
+        call2_body = {"model": "demo", "messages": [*copy.deepcopy(injected_system), *call1[1:], *tool_turn]}
+        call2 = asyncio.run(
+            flt.request(
+                call2_body,
+                __metadata__={"chat_id": "chat2", "message_id": "m1"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo", "info": {"params": {}}},
+            )
+        )["messages"]
+        assert call2[1]["content"].startswith(ce.SUMMARY_HEADING)
+
+        next_history = [*messages, *tool_turn, assistant("ok"), user("after")]
+        next_call1_body = {"model": "demo", "messages": [*copy.deepcopy(base_system), *copy.deepcopy(next_history)]}
+        next_call1 = asyncio.run(
+            flt.request(
+                next_call1_body,
+                __metadata__={"chat_id": "chat2", "message_id": "m2"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo", "info": {"params": {}}},
+            )
+        )["messages"]
+        assert next_call1[1]["content"].startswith(ce.SUMMARY_HEADING)
+        assert next_call1[1 : len(call2)] == call2[1:]
+
+    def test_dynamic_model_system_prompt_variables_do_not_double_count_on_tool_loop(self, monkeypatch):
+        calls = {"n": 0}
+        models_mod = ModuleType("open_webui.models.models")
+        payload_mod = ModuleType("open_webui.utils.payload")
+
+        class FakeModels:
+            @staticmethod
+            async def get_model_by_id(model_id):
+                return SimpleNamespace(params=SimpleNamespace(model_dump=lambda: {"system": "Time {{NOW}}. " + "r" * 2_000}))
+
+        async def fake_resolve(system, metadata=None, user=None):
+            calls["n"] += 1
+            return system.replace("{{NOW}}", f"12:00:0{calls['n']}")
+
+        models_mod.Models = FakeModels
+        payload_mod.resolve_system_prompt = fake_resolve
+        monkeypatch.setitem(sys.modules, "open_webui", ModuleType("open_webui"))
+        monkeypatch.setitem(sys.modules, "open_webui.models", ModuleType("open_webui.models"))
+        monkeypatch.setitem(sys.modules, "open_webui.models.models", models_mod)
+        monkeypatch.setitem(sys.modules, "open_webui.utils", ModuleType("open_webui.utils"))
+        monkeypatch.setitem(sys.modules, "open_webui.utils.payload", payload_mod)
+
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+        flt = make_filter(threshold=1_200, stub_min_chars=10_000)
+        messages = history(5, output_chars=200) + [user("ask")]
+
+        # Call 1 does not compact yet, but records overhead with resolved system prompt.
+        call1_body = {"model": "demo", "messages": [{"role": "system", "content": "base"}, *copy.deepcopy(messages)]}
+        call1 = asyncio.run(
+            flt.request(
+                call1_body,
+                __metadata__={"chat_id": "chat3", "message_id": "m1"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo", "info": {"params": {}}},
+            )
+        )["messages"]
+        assert not call1[1]["content"].startswith(ce.SUMMARY_HEADING)
+
+        # Call 2 has a different timestamp in the already-injected model prompt and must not add it a second time.
+        injected = f"Time 12:00:99. {'r' * 2_000}\nbase"
+        tool_turn = [assistant(calls=[("x1", "run_shell", {"command": "ls"})]), tool("x1", "ok")]
+        call2_body = {"model": "demo", "messages": [{"role": "system", "content": injected}, *call1[1:], *tool_turn]}
+        call2 = asyncio.run(
+            flt.request(
+                call2_body,
+                __metadata__={"chat_id": "chat3", "message_id": "m1"},
+                __user__={"id": "u1"},
+                __request__=request,
+                __model__={"id": "demo", "info": {"params": {}}},
+            )
+        )["messages"]
+        assert not call2[1]["content"].startswith(ce.SUMMARY_HEADING)
+        assert calls["n"] == 1
 
     def test_long_turn_is_cut_mid_turn_with_its_user_message_kept(self):
         messages = turn(1, output_chars=50) + turn(2, output_chars=600, calls=40)[:-1]

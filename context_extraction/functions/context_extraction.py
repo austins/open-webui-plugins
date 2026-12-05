@@ -1,10 +1,11 @@
 """
 title: Context Extraction
 description: Compacts long chats without a model call. Turn off Open WebUI's built-in Context Compaction (Admin Settings) while this filter is active, or the two will conflict. When the estimated request passes a share of the model's context window (taken from this filter's settings, the model's num_ctx, or the context length the provider reports, minus room for the reply), large older tool results become short stubs and older tool pictures become notes, and only if that is not enough are older turns replaced by extracted notes listing the requests, touched files, commands, and latest steps. Stubs and note steps name the tool call's ref so Chat Recall can read it back. Cuts depend only on the chat history, so they move only when the threshold is crossed. Warns, or optionally stops, when a request still cannot fit the model's known window. Pair it with the Chat Recall tool so the model can look up details the notes leave out.
-version: 1.2.0
+version: 1.2.1
 required_open_webui_version: 0.13.0
 """
 
+import inspect
 import json
 import logging
 import math
@@ -90,6 +91,60 @@ def _image_count(content: Any) -> int:
         for item in content
         if isinstance(item, dict) and item.get("type") in {"image_url", "input_image", "image"}
     )
+
+
+async def _resolve(value: Any) -> Any:
+    return await value if inspect.isawaitable(value) else value
+
+
+class _UserAdapter:
+    """Expose dict user fields to Open WebUI prompt-resolution helpers."""
+
+    def __init__(self, data: dict):
+        self._data = data
+        self.variables = data.get("variables") or {}
+
+    def model_dump(self) -> dict:
+        return self._data
+
+
+def _merged_system_text(system_messages: list[dict]) -> str:
+    return "\n".join(text for message in system_messages if (text := _content_text(message.get("content"))))
+
+
+async def _model_system_prompt(body: dict, metadata: Optional[dict], user: Any, model: Any) -> str:
+    """Read the model-level system prompt that Open WebUI injects after the first request filter."""
+    model = model if isinstance(model, dict) else {}
+    info = model.get("info") if isinstance(model.get("info"), dict) else {}
+    params = info.get("params") if isinstance(info.get("params"), dict) else {}
+    system = params.get("system")
+    if not isinstance(system, str) or not system:
+        model_id = body.get("model") or model.get("id")
+        if model_id:
+            try:
+                from open_webui.models.models import Models
+
+                model_info = await _resolve(Models.get_model_by_id(str(model_id)))
+                model_params = getattr(model_info, "params", None)
+                if hasattr(model_params, "model_dump"):
+                    model_params = model_params.model_dump()
+                if isinstance(model_params, dict):
+                    system = model_params.get("system")
+            except Exception:
+                log.debug("Context Extraction could not read model system prompt", exc_info=True)
+                system = None
+    if not isinstance(system, str) or not system:
+        return ""
+    try:
+        from open_webui.utils.payload import resolve_system_prompt
+
+        actor = _UserAdapter(user) if isinstance(user, dict) else user
+        resolved = await _resolve(resolve_system_prompt(system, metadata, actor))
+        if isinstance(resolved, str):
+            return resolved
+    except Exception:
+        log.debug("Context Extraction could not resolve model system prompt variables", exc_info=True)
+    return system
 
 
 def _is_real_user(message: dict) -> bool:
@@ -690,6 +745,19 @@ class Filter:
             for part in (user_id, metadata.get("chat_id"), metadata.get("message_id"))
         )
 
+    def _overhead(self, system_messages: list[dict], tools: Any, model_system: str = "") -> int:
+        # Match Open WebUI's merged system message and model prompt injection so all passes of a turn agree.
+        merged = _merged_system_text(system_messages)
+        if model_system and merged != model_system and not merged.startswith(model_system + "\n"):
+            merged = f"{model_system}\n{merged}" if merged else model_system
+        images = sum(_image_count(message.get("content")) for message in system_messages)
+        overhead = 0
+        if merged or images:
+            overhead = MESSAGE_OVERHEAD_TOKENS + self._tokens(len(merged)) + IMAGE_TOKENS * images
+        if tools:
+            overhead += self._tokens(len(json.dumps(tools, ensure_ascii=False, default=str)))
+        return overhead
+
     async def request(
         self,
         body: dict,
@@ -700,7 +768,7 @@ class Filter:
         __event_emitter__: Any = None,
     ) -> dict:
         try:
-            outcome = self._apply(body, __metadata__, __user__, __request__, __model__) or {}
+            outcome = await self._apply(body, __metadata__, __user__, __request__, __model__) or {}
         except Exception:
             log.exception("Context Extraction failed; sending the request unchanged")
             return body
@@ -733,7 +801,7 @@ class Filter:
             raise ValueError(statuses[-1])
         return body
 
-    def _apply(self, body: dict, metadata: Optional[dict], user: Any, request: Any, model: Any = None):
+    async def _apply(self, body: dict, metadata: Optional[dict], user: Any, request: Any, model: Any = None):
         messages = body.get("messages")
         if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
             return None
@@ -744,22 +812,42 @@ class Filter:
         system_messages = messages[:leading]
         conversation = messages[leading:]
 
+        effective_metadata = metadata if isinstance(metadata, dict) else body.get("metadata") or {}
+        has_message_id = bool(effective_metadata.get("message_id"))
         cache = self._cache(request)
         key = self._cache_key(metadata, user, body)
+        entry = cache.get(key)
         restored = False
         if _is_summary_pair(conversation):
-            # A tool-loop request repeats what this filter sent, plus the new tool messages.
-            entry = cache.get(key)
-            view = entry["view"] if entry else None
+            # A tool-loop request repeats what this filter sent, plus the tool messages.
+            view = entry.get("view") if entry else None
             if not view or [_fingerprint(message) for message in conversation[: len(view)]] != view:
                 log.warning("Context Extraction could not restore the compacted history; sending it as it is")
                 return None
             conversation = entry["conversation"] + conversation[len(view) :]
             restored = True
 
-        overhead = sum(self._message_tokens(message) for message in system_messages)
-        if body.get("tools"):
-            overhead += self._tokens(len(json.dumps(body["tools"], ensure_ascii=False, default=str)))
+        merged_system = _merged_system_text(system_messages)
+        if restored and isinstance(entry.get("overhead"), int):
+            overhead = entry["overhead"]
+            raw_system = entry.get("raw_system", merged_system)
+            has_model_system = bool(entry.get("has_model_system"))
+        else:
+            cached_raw = entry.get("raw_system") if (entry and has_message_id and entry.get("has_model_system")) else None
+            already_injected = (
+                cached_raw is not None
+                and merged_system != cached_raw
+                and (cached_raw == "" or merged_system.endswith("\n" + cached_raw))
+            )
+            if already_injected and isinstance(entry.get("overhead"), int):
+                overhead = entry["overhead"]
+                raw_system = cached_raw
+                has_model_system = True
+            else:
+                model_system = await _model_system_prompt(body, effective_metadata, user, model)
+                overhead = self._overhead(system_messages, body.get("tools"), model_system=model_system)
+                raw_system = merged_system
+                has_model_system = bool(model_system)
 
         budget = self.budget(body, model, request)
         plan = self.plan(conversation, overhead, budget["threshold"])
@@ -770,7 +858,20 @@ class Filter:
         if plan["cut"] == 0 and plan["stub_cut"] == 0:
             if restored:
                 body["messages"] = [*system_messages, *conversation]
-            cache.pop(key, None)
+            if has_message_id and has_model_system:
+                cache[key] = {
+                    "view": None,
+                    "conversation": None,
+                    "raw_system": raw_system,
+                    "has_model_system": True,
+                    "overhead": overhead,
+                    "at": time.time(),
+                }
+                cache.move_to_end(key)
+                while len(cache) > CACHE_MAX_ENTRIES:
+                    cache.popitem(last=False)
+            else:
+                cache.pop(key, None)
             return {"too_large": too_large}
 
         compacted = self.build(conversation, plan)
@@ -778,6 +879,9 @@ class Filter:
         cache[key] = {
             "view": [_fingerprint(message) for message in compacted],
             "conversation": conversation,
+            "raw_system": raw_system,
+            "has_model_system": has_model_system,
+            "overhead": overhead,
             "at": time.time(),
         }
         cache.move_to_end(key)
