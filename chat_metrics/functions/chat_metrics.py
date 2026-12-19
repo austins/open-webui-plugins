@@ -1,7 +1,7 @@
 """
 title: Chat Metrics
-description: Records chat counts, provider token usage and timings through Open WebUI's OpenTelemetry MeterProvider. Exports model IDs by default; set models to restrict labels.
-version: 1.0.0
+description: Records chat counts, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Exports model IDs by default; set models to restrict labels.
+version: 1.0.1
 required_open_webui_version: 0.14.3
 """
 
@@ -23,6 +23,14 @@ _registry = sys.modules.setdefault(_registry_name, ModuleType(_registry_name))
 _labels, _label_lock = vars(_registry).setdefault("budget", (set(), Lock()))
 _MODEL_ID = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.:-]*")
 _MAX_LABELS = 16
+
+
+def _metrics_enabled() -> bool:
+    try:
+        from open_webui.env import ENABLE_OTEL, ENABLE_OTEL_METRICS
+    except ImportError:
+        return False
+    return ENABLE_OTEL and ENABLE_OTEL_METRICS
 
 
 def _valid_model(model) -> bool:
@@ -132,7 +140,7 @@ class Filter:
 
         @model_validator(mode="after")
         def reserve_models(self):
-            if not self.models.strip():
+            if not self.models.strip() or not _metrics_enabled():
                 self._allowed = None
             else:
                 # An invalid nonblank list must stay restrictive, even if nothing qualifies.
@@ -146,7 +154,7 @@ class Filter:
     def __init__(self):
         self.valves = self.Valves()
         try:
-            self._metrics = _Metrics()
+            self._metrics = _Metrics() if _metrics_enabled() else None
         except Exception:
             # Optional telemetry must never fail plugin loading or expose SDK errors.
             self._metrics = None

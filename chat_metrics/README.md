@@ -13,6 +13,8 @@ If Open WebUI already exports metrics over OTLP, skip to step 3. You can leave t
 3. In Admin Settings > Functions, install the filter. If custom model aliases could reveal private information, set the `models` valve before enabling it. Enable the filter globally or for selected models. For API calls, leave `ENABLE_API_OUTLET_FILTERS=True` so the filter can count replies.
 4. Send a chat message and look for `webui.plugin.chat_metrics.requests` in your collector after the next export. Open WebUI exports every 10 seconds by default (`OTEL_METRICS_EXPORT_INTERVAL_MILLIS=10000`). Your collector may change metric names and units or add counter suffixes for Prometheus.
 
+Open WebUI reads `ENABLE_OTEL` and `ENABLE_OTEL_METRICS` at startup. If either is off, the filter creates no instruments, reserves no model labels and returns each request or event unchanged without timing it. You can leave the filter enabled. Restart Open WebUI after changing either flag. You don't need to reinstall the filter.
+
 ## Grouping by model
 
 By default, the filter exports model IDs automatically. **Custom model aliases can appear in your metrics.** If users can name models or the IDs contain private information, set the `models` valve to a comma-separated list of public IDs, such as `alpha,beta:8b`.

@@ -23,10 +23,17 @@ def reply(usage):
     }
 
 
-@pytest.fixture
-def chat(monkeypatch):
+@pytest.fixture(autouse=True)
+def host_env(monkeypatch):
+    env = SimpleNamespace(ENABLE_OTEL=True, ENABLE_OTEL_METRICS=True)
+    monkeypatch.setitem(sys.modules, "open_webui.env", env)
     monkeypatch.setattr(plugin, "_labels", set())
     monkeypatch.setattr(plugin._registry, "budget", (plugin._labels, plugin._label_lock))
+    return env
+
+
+@pytest.fixture
+def chat(monkeypatch):
     meter = Mock()
     instruments = {}
 
@@ -42,6 +49,28 @@ def chat(monkeypatch):
     monkeypatch.setitem(sys.modules, "opentelemetry.context", Mock())
     filter_ = plugin.Filter()
     return filter_, instruments
+
+
+@pytest.mark.parametrize("otel,metrics", [(False, False), (False, True), (True, False)])
+def test_disabled_host_skips_instruments_labels_and_hook_work(host_env, monkeypatch, otel, metrics):
+    host_env.ENABLE_OTEL = otel
+    host_env.ENABLE_OTEL_METRICS = metrics
+    instruments, clock = Mock(), Mock()
+    monkeypatch.setattr(plugin, "_Metrics", instruments)
+    monkeypatch.setattr(plugin, "monotonic", clock)
+    f = plugin.Filter()
+    f.valves = f.Valves(models="vendor/model")
+    req, meta = request(), {}
+    body = reply({"input_tokens": 3, "output_tokens": 2})
+    event = {"choices": [{"delta": {"content": "answer"}}]}
+    assert f.inlet(body, req, meta, {"id": "vendor/model"}) is body
+    assert f.request(body, req, meta) is body
+    assert f.stream(event, req, meta) is event
+    assert f.outlet(body, req, meta) is body
+    instruments.assert_not_called()
+    clock.assert_not_called()
+    assert not plugin._labels
+    assert not vars(req.state)
 
 
 def test_parallel_runs_replays_and_hot_path(chat, monkeypatch):
