@@ -1,28 +1,26 @@
 """
 title: Chat Metrics
-description: Records chat counts, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Exports model IDs by default; set models to restrict labels.
-version: 1.0.1
+description: Records chat and tool call counts, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Set models and tools to restrict exported names.
+version: 1.1.0
 required_open_webui_version: 0.14.3
 """
 
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from math import isfinite
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 from types import ModuleType
 
 from pydantic import BaseModel, Field, model_validator
 
 
-# Open WebUI loads each copy under a unique module name. Keep one label budget
+# Open WebUI loads each copy under a unique module name. Keep label budgets
 # for the lifetime of the process, just like the SDK's cumulative series.
 _registry_name = "_open_webui_plugin_chat_metrics"
 _registry = sys.modules.setdefault(_registry_name, ModuleType(_registry_name))
-_labels, _label_lock = vars(_registry).setdefault("budget", (set(), Lock()))
-_MODEL_ID = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.:-]*")
-_MAX_LABELS = 16
 
 
 def _metrics_enabled() -> bool:
@@ -33,35 +31,109 @@ def _metrics_enabled() -> bool:
     return ENABLE_OTEL and ENABLE_OTEL_METRICS
 
 
-def _valid_model(model) -> bool:
-    return type(model) is str and len(model) <= 64 and model != "other" and _MODEL_ID.fullmatch(model) is not None
+class _LabelBudget:
+    def __init__(self, key: str, limit: int, pattern: str):
+        self.labels, self.lock = vars(_registry).setdefault(key, (set(), Lock()))
+        self.limit = limit
+        self.pattern = re.compile(pattern)
+
+    def valid(self, name) -> bool:
+        return type(name) is str and len(name) <= 64 and name != "other" and self.pattern.fullmatch(name) is not None
+
+    def reserve(self, names: tuple[str, ...]) -> None:
+        if len(self.labels) >= self.limit or not self.lock.acquire(blocking=False):
+            return
+        try:
+            for name in names:
+                if len(self.labels) >= self.limit:
+                    break
+                self.labels.add(name)
+        finally:
+            self.lock.release()
+
+    def configure(self, value: str) -> tuple[str, ...] | None:
+        if not value.strip() or not _metrics_enabled():
+            return None
+        # An invalid nonblank list must stay restrictive, even if nothing qualifies.
+        allowed = tuple(
+            name for entry in value.split(",", self.limit)[:self.limit] if self.valid(name := entry.strip())
+        )
+        self.reserve(allowed)
+        return allowed
+
+    def label(self, name, allowed: tuple[str, ...] | None) -> str:
+        if not self.valid(name) or (allowed is not None and name not in allowed):
+            return "other"
+        if name not in self.labels:
+            # Retry the full list in order if the lock was busy during configuration.
+            self.reserve(allowed if allowed is not None else (name,))
+        return name if name in self.labels else "other"
 
 
-def _reserve_labels(models: tuple[str, ...]) -> None:
-    if len(_labels) >= _MAX_LABELS or not _label_lock.acquire(blocking=False):
-        return
-    try:
-        for model in models:
-            if len(_labels) >= _MAX_LABELS:
-                break
-            _labels.add(model)
-    finally:
-        _label_lock.release()
+_models = _LabelBudget("budget", 16, r"(?:[A-Za-z0-9][A-Za-z0-9_.-]*/)*[A-Za-z0-9][A-Za-z0-9_.:-]*")
+_tools = _LabelBudget("tool_budget", 512, r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?")
 
 
-def _model_label(model, allowed: tuple[str, ...] | None) -> str:
-    if not _valid_model(model) or (allowed is not None and model not in allowed):
-        return "other"
-    if model not in _labels:
-        # Retry the full list in order if the lock was busy during configuration.
-        _reserve_labels(allowed if allowed is not None else (model,))
-    return model if model in _labels else "other"
+def _tool_name(name, metadata: dict) -> str | None:
+    # Only export names from the host registry, never arbitrary model output.
+    tools = metadata.get("tools")
+    if type(name) is not str or len(name) > 64 or not isinstance(tools, dict):
+        return None
+    tool = tools.get(name)
+    if not isinstance(tool, dict):
+        return None
+    if tool.get("type") != "mcp":
+        return name
+
+    # Both halves can contain underscores. Match the client before replacing
+    # the separator in Open WebUI's sanitized server_tool name.
+    clients = metadata.get("mcp_clients")
+    client = tool.get("client")
+    if client is not None and isinstance(clients, dict):
+        for server, connection in clients.items():
+            if connection is client and isinstance(server, str):
+                prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", server)
+                if name.startswith(prefix + "_"):
+                    return prefix + "." + name[len(prefix) + 1:]
+                # Open WebUI shortens long aliases to 55 characters plus _hash.
+                if len(prefix) > 55 and name.startswith(prefix[:55]) and re.fullmatch(r"_[0-9a-f]{8}", name[55:]):
+                    return name[:55] + "." + name[56:]
+    return name
+
+
+def _tool_counts(output, metadata: dict, allowed: tuple[str, ...] | None, since: float | None) -> Counter[str]:
+    counts = Counter()
+    if not isinstance(output, list):
+        return counts
+    results = {
+        item["call_id"]
+        for item in output
+        if isinstance(item, dict)
+        and item.get("type") == "function_call_output"
+        and item.get("status") != "rejected"
+        and isinstance(item.get("call_id"), str)
+        and item["call_id"]
+    }
+    for item in output:
+        if not isinstance(item, dict) or item.get("type") != "function_call" or item.get("hidden"):
+            continue
+        if since is not None:
+            started = item.get("started_at")
+            if type(started) not in (int, float) or not since <= started < 2**63:
+                continue
+        call_id = item.get("call_id")
+        if isinstance(call_id, str) and call_id in results:
+            results.remove(call_id)
+            name = _tool_name(item.get("name"), metadata)
+            counts[_tools.label(name, allowed)] += 1
+    return counts
 
 
 @dataclass(slots=True)
 class _Run:
     start: float
     attributes: dict
+    tools_since: float | None = None
     first_content: bool = False
     calls: int = 0
 
@@ -94,6 +166,7 @@ class _Metrics:
         meter = metrics.get_meter("open_webui.chat_metrics")
         self.requests = meter.create_counter("webui.plugin.chat_metrics.requests", unit="1")
         self.completions = meter.create_counter("webui.plugin.chat_metrics.completions", unit="1")
+        self.tool_calls = meter.create_counter("webui.plugin.chat_metrics.tool_calls", unit="1")
         self.missing = meter.create_counter("webui.plugin.chat_metrics.missing_usage", unit="1")
         self.inputs = meter.create_counter("webui.plugin.chat_metrics.input_tokens", unit="{token}")
         self.outputs = meter.create_counter("webui.plugin.chat_metrics.output_tokens", unit="{token}")
@@ -136,19 +209,18 @@ class Filter:
             description="Blank exports up to 16 model IDs per process, including custom aliases. "
             "Comma-separated public IDs restrict labels and reserve free slots in list order.",
         )
-        _allowed: tuple[str, ...] | None = None
+        tools: str = Field(
+            default="",
+            description="Blank exports up to 512 registered tool names per process, including server.tool for MCP. "
+            "Comma-separated public names restrict labels and reserve free slots in list order.",
+        )
+        _allowed_models: tuple[str, ...] | None = None
+        _allowed_tools: tuple[str, ...] | None = None
 
         @model_validator(mode="after")
-        def reserve_models(self):
-            if not self.models.strip() or not _metrics_enabled():
-                self._allowed = None
-            else:
-                # An invalid nonblank list must stay restrictive, even if nothing qualifies.
-                self._allowed = tuple(
-                    name for entry in self.models.split(",", _MAX_LABELS)[:_MAX_LABELS]
-                    if _valid_model(name := entry.strip())
-                )
-                _reserve_labels(self._allowed)
+        def reserve_labels(self):
+            self._allowed_models = _models.configure(self.models)
+            self._allowed_tools = _tools.configure(self.tools)
             return self
 
     def __init__(self):
@@ -172,8 +244,13 @@ class Filter:
             if key in runs or len(runs) >= 32:
                 return body
             model = __model__.get("id") if isinstance(__model__, dict) else None
-            label = _model_label(model, self.valves._allowed)
+            label = _models.label(model, self.valves._allowed_models)
             run = runs[key] = _Run(monotonic(), {"model": label})
+            # An approval pause never reached outlet. Ordinary continuations
+            # replay counted calls; compare against Open WebUI's wall-clock started_at.
+            approval_resume = __metadata__.get("tool_approval_resume") in ("tools", "model")
+            if __metadata__.get("assistant_message_id") and not approval_resume:
+                run.tools_since = time()
             self._metrics.requests.add(1, run.attributes, self._metrics.context)
         except Exception:
             self._metrics = None
@@ -233,6 +310,9 @@ class Filter:
             if __metadata__.get("assistant_message_id") or not isinstance(usage, dict):
                 usage = {}
             self._metrics.complete(run, usage)
+            counts = _tool_counts(message.get("output"), __metadata__, self.valves._allowed_tools, run.tools_since)
+            for name, count in counts.items():
+                self._metrics.tool_calls.add(count, {"tool": name}, self._metrics.context)
         except Exception:
             self._metrics = None
         return body

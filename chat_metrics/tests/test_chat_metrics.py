@@ -27,8 +27,9 @@ def reply(usage):
 def host_env(monkeypatch):
     env = SimpleNamespace(ENABLE_OTEL=True, ENABLE_OTEL_METRICS=True)
     monkeypatch.setitem(sys.modules, "open_webui.env", env)
-    monkeypatch.setattr(plugin, "_labels", set())
-    monkeypatch.setattr(plugin._registry, "budget", (plugin._labels, plugin._label_lock))
+    for key, budget in (("budget", plugin._models), ("tool_budget", plugin._tools)):
+        monkeypatch.setattr(budget, "labels", set())
+        monkeypatch.setattr(plugin._registry, key, (budget.labels, budget.lock))
     return env
 
 
@@ -59,7 +60,7 @@ def test_disabled_host_skips_instruments_labels_and_hook_work(host_env, monkeypa
     monkeypatch.setattr(plugin, "_Metrics", instruments)
     monkeypatch.setattr(plugin, "monotonic", clock)
     f = plugin.Filter()
-    f.valves = f.Valves(models="vendor/model")
+    f.valves = f.Valves(models="vendor/model", tools="atlas.lookup")
     req, meta = request(), {}
     body = reply({"input_tokens": 3, "output_tokens": 2})
     event = {"choices": [{"delta": {"content": "answer"}}]}
@@ -69,7 +70,7 @@ def test_disabled_host_skips_instruments_labels_and_hook_work(host_env, monkeypa
     assert f.outlet(body, req, meta) is body
     instruments.assert_not_called()
     clock.assert_not_called()
-    assert not plugin._labels
+    assert not plugin._models.labels and not plugin._tools.labels
     assert not vars(req.state)
 
 
@@ -157,6 +158,128 @@ def test_responses_delta_and_tool_loop(chat):
     f._metrics.speed.record.assert_not_called()
 
 
+def tool_reply(*names):
+    body = reply(None)
+    output = body["messages"][-1]["output"] = []
+    for index, name in enumerate(names):
+        call_id = f"private-call-{index}"
+        output.extend([
+            {"type": "function_call", "call_id": call_id, "name": name, "arguments": "private-args"},
+            {"type": "function_call_output", "call_id": call_id, "output": "private-result", "status": "completed"},
+        ])
+    return body
+
+
+def test_tool_calls_use_resolved_server_and_only_current_results(chat):
+    f, instruments = chat
+    req = request()
+    first, second = object(), object()
+    meta = {
+        "tools": {
+            "north_hub_get_item": {"type": "mcp", "client": first},
+            "south-hub_get_item": {"type": "mcp", "client": second},
+            "search_web": {"type": "builtin"},
+        },
+        "mcp_clients": {"north": object(), "north_hub": first, "south-hub": second},
+    }
+    body = tool_reply("north_hub_get_item", "south-hub_get_item", "north_hub_get_item", "search_web")
+    body["messages"][0]["output"] = tool_reply("search_web")["messages"][-1]["output"]
+    output = body["messages"][-1]["output"]
+    output[0]["provider_function"] = {"name": "call_tool"}
+    output[1]["status"] = "failed"
+    output.extend([
+        *output[:2],
+        {"type": "function_call", "call_id": "unanswered", "name": "search_web"},
+        {"type": "function_call_output", "call_id": "orphan"},
+        {"type": "function_call", "call_id": "preload", "name": "search_web", "hidden": True},
+        {"type": "function_call_output", "call_id": "preload"},
+        {"type": "function_call", "call_id": [], "name": "search_web"},
+        {"type": "function_call_output", "call_id": []},
+        None,
+    ])
+    before = deepcopy(body)
+    f.inlet({}, req, meta, {"id": "alpha"})
+    f.request({}, req, meta)
+    f.request({}, req, meta)
+    assert f.outlet(body, req, meta) is body
+    f.outlet(body, req, meta)
+    meta["assistant_message_id"] = "prior"
+    req = request()
+    f.inlet({}, req, meta)
+    f.outlet(body, req, meta)
+    assert body == before
+    calls = instruments["webui.plugin.chat_metrics.tool_calls"].add.call_args_list
+    assert [c.args for c in calls] == [
+        (2, {"tool": "north_hub.get_item"}, f._metrics.context),
+        (1, {"tool": "south-hub.get_item"}, f._metrics.context),
+        (1, {"tool": "search_web"}, f._metrics.context),
+    ]
+    assert all("private" not in repr(i.mock_calls) for i in instruments.values())
+    assert "private" not in repr(vars(req.state))
+
+
+def test_tool_allowlist_applies_to_exported_names_and_rejects_unknown_names(chat):
+    f, _ = chat
+    client = object()
+    meta = {
+        "tools": {"atlas_lookup": {"type": "mcp", "client": client}, "search_web": {}, "bad/name": {}},
+        "mcp_clients": {"atlas": client},
+    }
+    for config, expected in (
+        ("", {"atlas.lookup": 1, "search_web": 1, "other": 3}),
+        (" atlas.lookup, private_text, bad/name ", {"atlas.lookup": 1, "other": 4}),
+        (" , bad/name ", {"other": 5}),
+    ):
+        f.valves.tools = config
+        req = request()
+        f.inlet({}, req, meta)
+        f.outlet(tool_reply("atlas_lookup", "search_web", "bad/name", "private_text", []), req, meta)
+        counter = f._metrics.tool_calls.add
+        assert {c.args[1]["tool"]: c.args[0] for c in counter.call_args_list} == expected
+        counter.reset_mock()
+
+
+def test_shortened_mcp_name_keeps_server_prefix_and_hash(chat):
+    f, _ = chat
+    client = object()
+    server = "s" * 56
+    alias = server[:55] + "_1234abcd"
+    meta = {"tools": {alias: {"type": "mcp", "client": client}}, "mcp_clients": {server: client}}
+    req = request()
+    f.inlet({}, req, meta)
+    f.outlet(tool_reply(alias), req, meta)
+    f._metrics.tool_calls.add.assert_called_once_with(1, {"tool": server[:55] + ".1234abcd"}, f._metrics.context)
+
+
+def test_continuation_counts_only_new_tool_executions(chat, monkeypatch):
+    f, _ = chat
+    monkeypatch.setattr(plugin, "time", lambda: 100)
+    req, meta = request(), {"assistant_message_id": "prior", "tools": {"search_web": {}}}
+    body = tool_reply("search_web", "search_web", "search_web")
+    output = body["messages"][-1]["output"]
+    output[0]["started_at"] = 90
+    output[2]["started_at"] = 101.5
+    f.inlet({}, req, meta)
+    f.outlet(body, req, meta)
+    f._metrics.tool_calls.add.assert_called_once_with(1, {"tool": "search_web"}, f._metrics.context)
+
+
+@pytest.mark.parametrize("resume", ["tools", "model"])
+def test_approval_resume_counts_paused_reply_once_without_rejections(chat, resume):
+    f, _ = chat
+    req = request()
+    meta = {"assistant_message_id": "prior", "tool_approval_resume": resume, "tools": {"search_web": {}}}
+    body = tool_reply("search_web", "search_web", "search_web")
+    output = body["messages"][-1]["output"]
+    output[0]["started_at"] = 90
+    output[2]["approved"] = True
+    output[4]["status"] = output[5]["status"] = "rejected"
+    f.inlet({}, req, meta)
+    f.outlet(body, req, meta)
+    f.outlet(body, req, meta)
+    f._metrics.tool_calls.add.assert_called_once_with(2, {"tool": "search_web"}, f._metrics.context)
+
+
 def label(f, model):
     f.inlet({"model": "body-alias"}, request(), {}, {"id": model})
     return f._metrics.requests.add.call_args.args[1]["model"]
@@ -221,6 +344,15 @@ def test_allowlist_changes_reserve_only_remaining_slots_in_order(chat):
 
 def test_process_cap_survives_reloads_and_valve_changes(chat, monkeypatch):
     f, _ = chat
+    f.valves.tools = "reserved"
+    f.valves.tools = ""
+    names = [f"tool_{i}" for i in range(512)]
+    meta = {"tools": dict.fromkeys([*names, "reserved"], {})}
+    req = request()
+    f.inlet({}, req, meta)
+    f.outlet(tool_reply(*names), req, meta)
+    calls = f._metrics.tool_calls.add.call_args_list
+    assert [c.args[1]["tool"] for c in calls] == [*names[:-1], "other"]
     assert label(f, "other") == "other"
     for i in range(16):
         assert label(f, f"m{i}") == f"m{i}"
@@ -238,6 +370,11 @@ def test_process_cap_survives_reloads_and_valve_changes(chat, monkeypatch):
     reloaded = module.Filter()
     assert label(reloaded, "extra") == "other"
     assert label(reloaded, "m15") == "m15"
+    reloaded.valves.tools = "tool_511, reserved"
+    req = request()
+    reloaded.inlet({}, req, meta)
+    reloaded.outlet(tool_reply("tool_511", "reserved"), req, meta)
+    assert [c.args[1]["tool"] for c in calls[-2:]] == ["other", "reserved"]
 
 
 def test_bounded_state_and_labels(chat):
@@ -280,15 +417,21 @@ def test_sdk_does_not_link_sampled_span(monkeypatch):
         span = trace.NonRecordingSpan(trace.SpanContext(42, 99, False, trace.TraceFlags(1)))
         with trace.use_span(span):
             f = plugin.Filter()
-            req, meta = request(), {}
+            req, meta = request(), {"tools": {"search_web": {"type": "builtin"}}}
             f.inlet({}, req, meta)
             f.request({}, req, meta)
             f.stream({"type": "response.output_text.delta", "delta": "private"}, req, meta)
-            f.outlet(reply({"input_tokens": 8, "output_tokens": 4, "predicted_n": 4, "predicted_ms": 200}), req, meta)
+            body = tool_reply("search_web", "search_web")
+            body["messages"][-1]["usage"] = {
+                "input_tokens": 8, "output_tokens": 4, "predicted_n": 4, "predicted_ms": 200
+            }
+            f.outlet(body, req, meta)
         data = reader.get_metrics_data().resource_metrics[0].scope_metrics[0]
         points = {m.name: m.data.data_points[0] for m in data.metrics}
         assert points["webui.plugin.chat_metrics.generation_rate"].sum == 20
-        assert all(p.attributes == {"model": "other"} for p in points.values())
         assert all(not e.span_id and not e.trace_id for p in points.values() for e in p.exemplars)
+        tools = points.pop("webui.plugin.chat_metrics.tool_calls")
+        assert tools.attributes == {"tool": "search_web"} and tools.value == 2
+        assert all(p.attributes == {"model": "other"} for p in points.values())
     finally:
         provider.shutdown()
