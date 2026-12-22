@@ -170,6 +170,23 @@ def tool_reply(*names):
     return body
 
 
+def test_missing_and_invalid_tool_statuses_count_as_unknown_but_rejections_are_excluded(chat):
+    f, _ = chat
+    req = request()
+    meta = {"tools": {"search_web": {}}}
+    body = tool_reply(*(["search_web"] * 4))
+    results = body["messages"][-1]["output"][1::2]
+    del results[0]["status"]
+    results[1]["status"] = "private-status"
+    results[2]["status"] = []
+    results[3]["status"] = "rejected"
+    f.inlet({}, req, meta)
+    f.outlet(body, req, meta)
+    f._metrics.tool_calls.add.assert_called_once_with(
+        3, {"tool": "search_web", "status": "unknown"}, f._metrics.context
+    )
+
+
 def test_tool_calls_use_resolved_server_and_only_current_results(chat):
     f, instruments = chat
     req = request()
@@ -210,9 +227,10 @@ def test_tool_calls_use_resolved_server_and_only_current_results(chat):
     assert body == before
     calls = instruments["webui.plugin.chat_metrics.tool_calls"].add.call_args_list
     assert [c.args for c in calls] == [
-        (2, {"tool": "north_hub.get_item"}, f._metrics.context),
-        (1, {"tool": "south-hub.get_item"}, f._metrics.context),
-        (1, {"tool": "search_web"}, f._metrics.context),
+        (1, {"tool": "north_hub.get_item", "status": "failed"}, f._metrics.context),
+        (1, {"tool": "south-hub.get_item", "status": "completed"}, f._metrics.context),
+        (1, {"tool": "north_hub.get_item", "status": "completed"}, f._metrics.context),
+        (1, {"tool": "search_web", "status": "completed"}, f._metrics.context),
     ]
     assert all("private" not in repr(i.mock_calls) for i in instruments.values())
     assert "private" not in repr(vars(req.state))
@@ -248,7 +266,7 @@ def test_shortened_mcp_name_keeps_server_prefix_and_hash(chat):
     req = request()
     f.inlet({}, req, meta)
     f.outlet(tool_reply(alias), req, meta)
-    f._metrics.tool_calls.add.assert_called_once_with(1, {"tool": server[:55] + ".1234abcd"}, f._metrics.context)
+    f._metrics.tool_calls.add.assert_called_once_with(1, {"tool": server[:55] + ".1234abcd", "status": "completed"}, f._metrics.context)
 
 
 def test_continuation_counts_only_new_tool_executions(chat, monkeypatch):
@@ -261,7 +279,7 @@ def test_continuation_counts_only_new_tool_executions(chat, monkeypatch):
     output[2]["started_at"] = 101.5
     f.inlet({}, req, meta)
     f.outlet(body, req, meta)
-    f._metrics.tool_calls.add.assert_called_once_with(1, {"tool": "search_web"}, f._metrics.context)
+    f._metrics.tool_calls.add.assert_called_once_with(1, {"tool": "search_web", "status": "completed"}, f._metrics.context)
 
 
 @pytest.mark.parametrize("resume", ["tools", "model"])
@@ -277,7 +295,7 @@ def test_approval_resume_counts_paused_reply_once_without_rejections(chat, resum
     f.inlet({}, req, meta)
     f.outlet(body, req, meta)
     f.outlet(body, req, meta)
-    f._metrics.tool_calls.add.assert_called_once_with(2, {"tool": "search_web"}, f._metrics.context)
+    f._metrics.tool_calls.add.assert_called_once_with(2, {"tool": "search_web", "status": "completed"}, f._metrics.context)
 
 
 def label(f, model):
@@ -431,7 +449,7 @@ def test_sdk_does_not_link_sampled_span(monkeypatch):
         assert points["webui.plugin.chat_metrics.generation_rate"].sum == 20
         assert all(not e.span_id and not e.trace_id for p in points.values() for e in p.exemplars)
         tools = points.pop("webui.plugin.chat_metrics.tool_calls")
-        assert tools.attributes == {"tool": "search_web"} and tools.value == 2
+        assert tools.attributes == {"tool": "search_web", "status": "completed"} and tools.value == 2
         assert all(p.attributes == {"model": "other"} for p in points.values())
     finally:
         provider.shutdown()

@@ -1,7 +1,7 @@
 """
 title: Chat Metrics
-description: Records chat and tool call counts, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Set models and tools to restrict exported names.
-version: 1.1.0
+description: Records chat counts, tool calls by status, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Set models and tools to restrict exported names.
+version: 1.2.0
 required_open_webui_version: 0.14.3
 """
 
@@ -101,12 +101,12 @@ def _tool_name(name, metadata: dict) -> str | None:
     return name
 
 
-def _tool_counts(output, metadata: dict, allowed: tuple[str, ...] | None, since: float | None) -> Counter[str]:
+def _tool_counts(output, metadata: dict, allowed: tuple[str, ...] | None, since: float | None) -> Counter[tuple[str, str]]:
     counts = Counter()
     if not isinstance(output, list):
         return counts
     results = {
-        item["call_id"]
+        item["call_id"]: item.get("status")
         for item in output
         if isinstance(item, dict)
         and item.get("type") == "function_call_output"
@@ -123,9 +123,11 @@ def _tool_counts(output, metadata: dict, allowed: tuple[str, ...] | None, since:
                 continue
         call_id = item.get("call_id")
         if isinstance(call_id, str) and call_id in results:
-            results.remove(call_id)
+            status = results.pop(call_id)
+            if status not in ("completed", "failed"):
+                status = "unknown"
             name = _tool_name(item.get("name"), metadata)
-            counts[_tools.label(name, allowed)] += 1
+            counts[_tools.label(name, allowed), status] += 1
     return counts
 
 
@@ -311,8 +313,8 @@ class Filter:
                 usage = {}
             self._metrics.complete(run, usage)
             counts = _tool_counts(message.get("output"), __metadata__, self.valves._allowed_tools, run.tools_since)
-            for name, count in counts.items():
-                self._metrics.tool_calls.add(count, {"tool": name}, self._metrics.context)
+            for (name, status), count in counts.items():
+                self._metrics.tool_calls.add(count, {"tool": name, "status": status}, self._metrics.context)
         except Exception:
             self._metrics = None
         return body
