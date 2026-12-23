@@ -21,7 +21,7 @@ By default, the filter exports model IDs automatically. **Custom model aliases c
 
 Leave `models` blank for automatic labeling. With a nonblank list, only exact matches among the first 16 entries qualify. If none are valid, every model gets `other`. To group all models under `other` deliberately, set `models` to `other`.
 
-All metrics except `tool_calls` use only the `model` attribute. The filter reads the model ID Open WebUI supplies at `inlet`, which may identify a router rather than the backend that generated the reply.
+All metrics use the `model` attribute. The filter reads `__model__["id"]` at `inlet`. If Open WebUI has already resolved a router, this can be the selected backend rather than the requested model. Routing after `inlet` won't change the label.
 
 IDs can include a provider or namespace, such as `vendor/model` or `hf.co/org/model:8b`. The entire ID must fit in 64 characters. Each slash-separated part must start with an ASCII letter or digit. The rest can include ASCII letters, digits, dots, underscores and hyphens. The final part can also contain colons. URLs, empty parts, whitespace and invalid or missing IDs fall back to `other`. The filter never truncates IDs.
 
@@ -31,9 +31,9 @@ Set `models` before enabling the filter if you need to guarantee space for speci
 
 ## Grouping by tool
 
-`tool_calls` groups calls by `tool` and `status`. By default, the filter exports registered tool names as they're called. Built-in tools keep their names, such as `search_web`. MCP tools use `server.tool`, so `north_hub.get_item` and `south-hub.get_item` count separately. The filter matches the MCP client to its server rather than guessing where to split underscores. If it can't match the prefix, it keeps Open WebUI's registered name.
+`tool_calls` groups calls by `model`, `tool` and `status`. Sum across models for per-tool status totals. By default, the filter exports registered tool names as they're called. Built-in tools keep their names, such as `search_web`. MCP tools use `server.tool`, so `north_hub.get_item` and `south-hub.get_item` count separately. The filter matches the MCP client to its server rather than guessing where to split underscores. If it can't match the prefix, it keeps Open WebUI's registered name.
 
-The filter reads `status` from the matching `function_call_output`. It keeps `completed` and `failed`, skips `rejected`, and groups missing or unrecognized values under `unknown`. Open WebUI detects some errors from the result text, so `completed` doesn't guarantee the tool succeeded. Sum across statuses for the previous per-tool totals.
+The filter reads `status` from the matching `function_call_output`. It keeps `completed` and `failed`, skips `rejected`, and groups missing or unrecognized values under `unknown`. Open WebUI detects some errors from the result text, so `completed` doesn't guarantee the tool succeeded.
 
 Set `tools` to a comma-separated list of public labels, such as `north_hub.get_item,search_web`, to restrict exports. Use `other` to count all calls without naming any tools. The same reservation and restart rules as `models` apply, with a separate budget of 512 names per worker. Only the first 512 entries qualify. Unregistered, invalid, unlisted and overflow names count under `other`.
 
@@ -47,7 +47,7 @@ Open WebUI calls `inlet` when a model run starts, `stream` for each streamed eve
 | --- | --- | --- |
 | `webui.plugin.chat_metrics.requests` | Counter, `1` | Once per model run at `inlet`. Tool calls don't add requests. |
 | `webui.plugin.chat_metrics.completions` | Counter, `1` | Once when `outlet` sees the matching assistant reply. |
-| `webui.plugin.chat_metrics.tool_calls` | Counter, `1` | Once per distinct visible tool call with a matching result in that reply, grouped by tool and status. Rejected calls don’t count. |
+| `webui.plugin.chat_metrics.tool_calls` | Counter, `1` | Once per distinct visible tool call with a matching result in that reply, grouped by model, tool and status. Rejected calls don’t count. |
 | `webui.plugin.chat_metrics.input_tokens` | Counter, `{token}` | Input tokens the provider reported for the reply. |
 | `webui.plugin.chat_metrics.output_tokens` | Counter, `{token}` | Output tokens the provider reported for the reply. |
 | `webui.plugin.chat_metrics.missing_usage` | Counter, `1` | Once per reply with missing, invalid or incomplete usage, including continuations. |
@@ -81,7 +81,9 @@ Open WebUI's [middleware](https://github.com/open-webui/open-webui/blob/v0.14.3/
 
 The hooks run synchronously without I/O, background tasks or payload copies. After the first text chunk, the filter only checks request state. Open WebUI still has to dispatch the hooks and parse the stream, and the SDK aggregates measurements in memory. If the SDK is unavailable, chats continue without metrics. If recording throws an exception, that filter instance stops recording without logging the error or interrupting the chat.
 
-With classic Prometheus histograms and the filter's bucket settings, each model label adds up to 45 series per target, or 765 for 16 IDs plus `other`. The tool counter adds at most 1,539 series (512 names plus `other`, each with 3 statuses), for a combined maximum of 2,304 per target. More calls update the same series. Replicas, extra exporter labels and different names admitted after restarts can increase storage use.
+With classic Prometheus histograms and the filter's bucket settings, metrics other than `tool_calls` add up to 45 series per model per target, or 765 for 16 IDs plus `other`. The tool counter allows 1,539 combinations per model (512 names plus `other`, each with 3 statuses), or 26,163 possible combinations across all 17 model labels. Only observed combinations count.
+
+OpenTelemetry Python SDK 1.45.2 defaults to 2,000 distinct attribute combinations for the tool counter. It counts additional combinations together under `otel.metric.overflow=true` without `model`, `tool` or `status`. Grouped totals can therefore undercount. To stay below the limit with three model labels, for example, allowlist 200 tools: including `other` for tools, that's at most 1,809 combinations. Count `other` as an additional model label if it occurs. Replicas, extra exporter labels and different names admitted after restarts can increase storage use.
 
 ## Updating or removing the filter
 

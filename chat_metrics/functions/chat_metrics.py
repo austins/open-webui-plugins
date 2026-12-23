@@ -1,7 +1,7 @@
 """
 title: Chat Metrics
-description: Records chat counts, tool calls by status, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Set models and tools to restrict exported names.
-version: 1.2.0
+description: Records chat counts, tool calls by model, tool and status, provider token usage and timings when Open WebUI's OpenTelemetry metrics are enabled. Set models and tools to restrict exported names.
+version: 1.3.0
 required_open_webui_version: 0.14.3
 """
 
@@ -314,7 +314,8 @@ class Filter:
             self._metrics.complete(run, usage)
             counts = _tool_counts(message.get("output"), __metadata__, self.valves._allowed_tools, run.tools_since)
             for (name, status), count in counts.items():
-                self._metrics.tool_calls.add(count, {"tool": name, "status": status}, self._metrics.context)
+                attributes = {**run.attributes, "tool": name, "status": status}
+                self._metrics.tool_calls.add(count, attributes, self._metrics.context)
         except Exception:
             self._metrics = None
         return body
