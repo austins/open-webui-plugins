@@ -57,6 +57,8 @@ Open WebUI calls `inlet` when a model run starts, `stream` for each streamed eve
 
 ### Interpreting the counts
 
+Open WebUI routes machine agents outside the normal chat filter pipeline ([verified in the 0.14.3 source](https://github.com/open-webui/open-webui/blob/v0.14.3/backend/open_webui/main.py#L1733-L1752)), so the filter doesn't count those runs. The filter itself doesn't exclude machine agents. Regular model runs still count in folders or when using machine tools.
+
 A completion doesn't guarantee success. A pause, cancellation, error or skipped hook can leave a request without a matching reply. Don't use the difference between requests and completions to count errors or active requests.
 
 The filter matches `function_call` and `function_call_output` by call ID in the current reply's structured `output`. Two calls to the same tool with different IDs count twice. These are recorded attempts, not proof of execution: Open WebUI can return an error before running a tool. Hidden calls, rejected approvals, unanswered requests and replies without structured results don't count.
